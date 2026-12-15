@@ -8,12 +8,14 @@ import queue
 import random
 import threading
 import time
+import uuid
+from pathlib import Path
 from dotenv import load_dotenv
 import gradio as gr
 import soundfile as sf
 import torch
 
-load_dotenv()
+load_dotenv(Path(__file__).resolve().parent / ".env")
 
 from core import (
     MODELS,
@@ -27,7 +29,7 @@ from core import (
     get_device_info,
     get_loaded_model_name,
     list_recent_outputs,
-    load_model,
+    preload_model,
     parse_cfg_sweep,
     read_wav_metadata,
     unload_model,
@@ -563,7 +565,9 @@ def audio_accordion_label(mode: str) -> str:
     return AUDIO_ACCORDION_LABEL
 
 
-def postproc_accordion_label(embed_metadata: bool, normalize: bool, fade_out_seconds: float) -> str:
+def postproc_accordion_label(
+    embed_metadata: bool, normalize: bool, fade_out_seconds: float
+) -> str:
     """Accordion title summarizing non-default output options while collapsed."""
     parts = []
     if normalize:
@@ -572,7 +576,11 @@ def postproc_accordion_label(embed_metadata: bool, normalize: bool, fade_out_sec
         parts.append(f"Fade {float(fade_out_seconds):g}s")
     if not embed_metadata:
         parts.append("Metadata off")
-    return f"{POSTPROC_ACCORDION_LABEL} · {' · '.join(parts)}" if parts else POSTPROC_ACCORDION_LABEL
+    return (
+        f"{POSTPROC_ACCORDION_LABEL} · {' · '.join(parts)}"
+        if parts
+        else POSTPROC_ACCORDION_LABEL
+    )
 
 
 def _format_timecode(seconds: float, tenths: bool = True) -> str:
@@ -586,7 +594,9 @@ def _format_timecode(seconds: float, tenths: bool = True) -> str:
     return f"{mins}:{rem:04.1f}"
 
 
-def _render_inpaint_range_html(tab_key: str, max_s: float, start_s: float, end_s: float) -> str:
+def _render_inpaint_range_html(
+    tab_key: str, max_s: float, start_s: float, end_s: float
+) -> str:
     """Render a native dual-thumb HTML range slider for selecting Inpaint Start and End on one track."""
     max_v = max(0.2, round(float(max_s), 1))
     s = max(0.0, min(round(float(start_s), 1), round(max_v - 0.1, 1)))
@@ -714,15 +724,28 @@ def _build_generation_plan(
     inpaint_path: str | None = None
     if audio_mode == "Audio-to-Audio (Remix)":
         if not source_audio:
-            raise gr.Error("❌ Please upload or select a Source Audio file for Remix mode.")
+            raise gr.Error(
+                "❌ Please upload or select a Source Audio file for Remix mode."
+            )
         init_path = source_audio
     elif audio_mode == "Inpainting":
         if not source_audio:
-            raise gr.Error("❌ Please upload or select a Source Audio file for Inpainting mode.")
-        if inpaint_start is None or inpaint_end is None or float(inpaint_start) < 0 or float(inpaint_end) <= float(inpaint_start):
-            raise gr.Error("❌ Inpainting requires valid start/end times with End > Start >= 0.")
+            raise gr.Error(
+                "❌ Please upload or select a Source Audio file for Inpainting mode."
+            )
+        if (
+            inpaint_start is None
+            or inpaint_end is None
+            or float(inpaint_start) < 0
+            or float(inpaint_end) <= float(inpaint_start)
+        ):
+            raise gr.Error(
+                "❌ Inpainting requires valid start/end times with End > Start >= 0."
+            )
         if float(inpaint_start) >= float(duration):
-            raise gr.Error(f"❌ Inpaint Start ({float(inpaint_start):g}s) must be earlier than Duration ({float(duration):g}s).")
+            raise gr.Error(
+                f"❌ Inpaint Start ({float(inpaint_start):g}s) must be earlier than Duration ({float(duration):g}s)."
+            )
         inpaint_path = source_audio
 
     def _cfg_dict(cfg_val: float, seed_val: int) -> dict:
@@ -757,14 +780,21 @@ def _build_generation_plan(
         }
 
     if mode == "CFG Sweep":
-        shared_seed = random.randint(0, 2**31 - 1) if (seed is None or int(seed) == -1) else int(seed)
+        shared_seed = (
+            random.randint(0, 2**31 - 1)
+            if (seed is None or int(seed) == -1)
+            else int(seed)
+        )
         return {
             "mode": "CFG Sweep",
             "model_name": model_name,
             "configs": [_cfg_dict(c_val, shared_seed) for c_val in cfgs],
             "labels": labels,
             "header": f"[sweep] Starting CFG Sweep ({len(cfgs)} variations) | Shared Seed: {shared_seed}",
-            "var_headers": [f"\n[variation {i + 1}/{len(cfgs)}] CFG: {c_val} (Seed: {shared_seed})" for i, c_val in enumerate(cfgs)],
+            "var_headers": [
+                f"\n[variation {i + 1}/{len(cfgs)}] CFG: {c_val} (Seed: {shared_seed})"
+                for i, c_val in enumerate(cfgs)
+            ],
             "summary_msg": f"Completed CFG Sweep: {len(cfgs)} variations generated with Seed {shared_seed}.",
             "last_seed": shared_seed,
         }
@@ -776,13 +806,18 @@ def _build_generation_plan(
         "configs": [_cfg_dict(cfg, s_val) for s_val in seeds_list],
         "labels": labels,
         "header": f"[batch] Starting Seed Batch ({len(seeds_list)} variations) | CFG: {cfg}",
-        "var_headers": [f"\n[variation {i + 1}/{len(seeds_list)}] Seed: {s_val} (CFG: {cfg})" for i, s_val in enumerate(seeds_list)],
+        "var_headers": [
+            f"\n[variation {i + 1}/{len(seeds_list)}] Seed: {s_val} (CFG: {cfg})"
+            for i, s_val in enumerate(seeds_list)
+        ],
         "summary_msg": f"Completed Seed Batch: {len(seeds_list)} variations generated with Seeds {seeds_str}.",
         "last_seed": seeds_list[0],
     }
 
 
-def _format_slot_error(err: Exception, duration: float, model_name: str, logs: list[str]) -> tuple[str, str]:
+def _format_slot_error(
+    err: Exception, duration: float, model_name: str, logs: list[str]
+) -> tuple[str, str]:
     """Handle OOM/domain error cleanup and return (toast_error_msg, console_display_text)."""
     if isinstance(err, StableAudioError):
         toast_msg = str(err)
@@ -809,11 +844,39 @@ def _format_slot_error(err: Exception, duration: float, model_name: str, logs: l
     return toast_msg, full_log
 
 
-_UI_CANCEL_EVENT = threading.Event()
+_JOB_EVENTS: dict[str, threading.Event] = {}
+_JOB_EVENTS_LOCK = threading.Lock()
 _LIVE_LOGS: dict[str, dict] = {}
 
 
-def _set_live_logs(key: str | None, lines: list[str], sampling: str | None = None) -> None:
+def _create_job_event() -> str:
+    """Create a per-generation cancellation event and return its job id."""
+    job_id = uuid.uuid4().hex
+    with _JOB_EVENTS_LOCK:
+        _JOB_EVENTS[job_id] = threading.Event()
+    return job_id
+
+
+def _get_job_event(job_id: str | None) -> threading.Event:
+    """Look up a job's cancellation event; fall back to a fresh event if missing."""
+    if job_id:
+        with _JOB_EVENTS_LOCK:
+            event = _JOB_EVENTS.get(job_id)
+        if event is not None:
+            return event
+    return threading.Event()
+
+
+def _drop_job_event(job_id: str | None) -> None:
+    """Remove a finished job's cancellation event from the registry."""
+    if job_id:
+        with _JOB_EVENTS_LOCK:
+            _JOB_EVENTS.pop(job_id, None)
+
+
+def _set_live_logs(
+    key: str | None, lines: list[str], sampling: str | None = None
+) -> None:
     """Record live status lines for a model tab so gr.Timer can stream them without yielding."""
     if key is None:
         return
@@ -919,7 +982,9 @@ def _run_worker_with_progress(
 
         elif event_type == "cancelled":
             cancel_msg = f"⏹️ {payload or 'Generation cancelled.'}"
-            display_text = f"{chr(10).join(logs)}\n\n{cancel_msg}" if logs else cancel_msg
+            display_text = (
+                f"{chr(10).join(logs)}\n\n{cancel_msg}" if logs else cancel_msg
+            )
             return "cancelled", None, display_text
 
         elif event_type == "error":
@@ -937,9 +1002,10 @@ def _run_load_blocking(
     live_log_key: str | None = None,
 ) -> tuple[str, object, str]:
     """Load model weights in a worker thread with progress routed to the model banner."""
+
     def worker(q: queue.Queue, queue_progress, status_callback):
         try:
-            load_model(
+            preload_model(
                 model_name=model_name,
                 progress=queue_progress,
                 status_callback=status_callback,
@@ -971,6 +1037,7 @@ def _run_job_blocking(
     live_log_key: str | None = None,
 ) -> tuple[str, object, str]:
     """Run a single GenerationConfig without intermediate yields so gr.Progress never flickers."""
+
     def worker(q: queue.Queue, queue_progress, status_callback):
         try:
             config = GenerationConfig(**config_dict)
@@ -995,224 +1062,6 @@ def _run_job_blocking(
         init_msg=init_msg,
         live_log_key=live_log_key,
     )
-
-
-def _run_job_stream(
-    config_dict: dict,
-    progress,
-    logs: list[str],
-    cancel_event: threading.Event,
-    header_lines: list[str] | None = None,
-    init_msg: str | None = None,
-):
-    """Run a single GenerationConfig in a worker thread, yielding thread-safe progress and SSE heartbeats."""
-    q: queue.Queue = queue.Queue()
-
-    if header_lines:
-        if init_msg and logs == [init_msg]:
-            logs.clear()
-        logs.extend(header_lines)
-        yield ("status", None, "\n".join(logs))
-
-    def queue_progress(value, desc=None, unit=None):
-        q.put(("progress", (value, desc, unit)))
-
-    def worker():
-        try:
-            config = GenerationConfig(**config_dict)
-            config.validate()
-            result = generate_audio(
-                config=config,
-                progress=queue_progress,
-                status_callback=lambda msg: q.put(("status", msg)),
-                cancel_event=cancel_event,
-            )
-            q.put(("done", result))
-        except GenerationCancelledError as e:
-            q.put(("cancelled", str(e)))
-        except Exception as e:
-            q.put(("error", e))
-
-    thread = threading.Thread(target=worker, daemon=True)
-    thread.start()
-
-    active_sampling_bar = None
-    last_activity_time = time.time()
-    stage_start_time = time.time()
-
-    try:
-        while True:
-            try:
-                event_type, payload = q.get(timeout=0.1)
-            except queue.Empty:
-                if not thread.is_alive() and q.empty():
-                    break
-                now = time.time()
-                if now - last_activity_time >= 2.0 and active_sampling_bar is None and logs:
-                    last_activity_time = now
-                    elapsed_s = int(now - stage_start_time)
-                    heartbeat_logs = list(logs)
-                    heartbeat_logs[-1] = f"{heartbeat_logs[-1]} ({elapsed_s}s)"
-                    yield ("status", None, "\n".join(heartbeat_logs))
-                continue
-
-            last_activity_time = time.time()
-
-            if event_type == "progress":
-                val, desc, unit = payload
-                if progress is not None:
-                    if unit is not None:
-                        progress(val, desc=desc, unit=unit)
-                    else:
-                        progress(val, desc=desc)
-
-            elif event_type == "status":
-                if init_msg and logs == [init_msg]:
-                    logs.clear()
-
-                if payload.startswith("[sampling]"):
-                    active_sampling_bar = payload
-                else:
-                    logs.append(payload)
-                    active_sampling_bar = None
-                    stage_start_time = time.time()
-
-                display_text = "\n".join(logs)
-                if active_sampling_bar:
-                    display_text = f"{display_text}\n{active_sampling_bar}" if display_text else active_sampling_bar
-                yield ("status", None, display_text)
-
-            elif event_type == "done":
-                yield ("done", payload, "\n".join(logs))
-                break
-
-            elif event_type == "cancelled":
-                cancel_msg = f"⏹️ {payload or 'Generation cancelled.'}"
-                display_text = f"{chr(10).join(logs)}\n\n{cancel_msg}" if logs else cancel_msg
-                yield ("cancelled", None, display_text)
-                break
-
-            elif event_type == "error":
-                yield ("error", payload, "\n".join(logs))
-                break
-    finally:
-        cancel_event.set()
-
-
-def generate(
-    model_name: str,
-    prompt: str,
-    negative_prompt: str,
-    duration: float,
-    steps: int,
-    cfg: float,
-    cfg_sweep_text: str,
-    is_sweep: bool | str,
-    embed_metadata: bool,
-    seed: int,
-    seed_batch_count: int = 2,
-    audio_mode: str = "Off",
-    source_audio: str | None = None,
-    init_noise_level: float = 0.5,
-    inpaint_start: float = 0.0,
-    inpaint_end: float = 5.0,
-    normalize_audio: bool = False,
-    fade_out_seconds: float = 0.0,
-    progress=gr.Progress(track_tqdm=False),
-):
-    """Generate audio (Single, CFG Sweep, or Seed Batch) in a single streaming generator."""
-    plan = _build_generation_plan(
-        model_name=model_name,
-        prompt=prompt,
-        negative_prompt=negative_prompt,
-        duration=duration,
-        steps=steps,
-        cfg=cfg,
-        cfg_sweep_text=cfg_sweep_text,
-        is_sweep=is_sweep,
-        embed_metadata=embed_metadata,
-        seed=seed,
-        seed_batch_count=seed_batch_count,
-        audio_mode=audio_mode,
-        source_audio=source_audio,
-        init_noise_level=init_noise_level,
-        inpaint_start=inpaint_start,
-        inpaint_end=inpaint_end,
-        normalize_audio=normalize_audio,
-        fade_out_seconds=fade_out_seconds,
-    )
-
-    mode = plan["mode"]
-    is_multi = mode != "Single"
-    variation_labels = plan["labels"]
-    init_msg = f"Initializing {model_name}..."
-    logs: list[str] = [init_msg]
-
-    yield None, gr.update(value=None), gr.update(value=None), gr.update(value=None), gr.update(value=None), gr.update(value=None), gr.update(), init_msg
-
-    sweep_files: list[str | None] = [None, None, None, None, None]
-
-    def _sweep_updates(files: list[str | None]):
-        if not is_multi:
-            return [gr.update(value=None)] * 5
-        updates = []
-        for i in range(5):
-            if i < len(variation_labels):
-                f_path = files[i] if i < len(files) else None
-                updates.append(gr.update(value=f_path, visible=True, label=variation_labels[i]))
-            else:
-                updates.append(gr.update(value=None, visible=False))
-        return updates
-
-    cancel_event = threading.Event()
-    configs = plan["configs"]
-    total = len(configs)
-
-    for idx, cfg_dict in enumerate(configs):
-        header_lines: list[str] = []
-        if is_multi:
-            if idx == 0:
-                header_lines.append(plan["header"])
-            header_lines.append(plan["var_headers"][idx])
-
-        def _prefixed_progress(val, desc=None, unit=None, _idx=idx):
-            if progress is None:
-                return
-            if is_multi and desc:
-                desc = f"[{_idx + 1}/{total} · {variation_labels[_idx]}] {desc}"
-            if unit is not None:
-                progress(val, desc=desc, unit=unit)
-            else:
-                progress(val, desc=desc)
-
-        for kind, payload, display_text in _run_job_stream(
-            cfg_dict,
-            _prefixed_progress,
-            logs,
-            cancel_event,
-            header_lines=header_lines,
-            init_msg=init_msg,
-        ):
-            if kind == "status":
-                yield None, *(_sweep_updates(sweep_files)), gr.update(), display_text
-            elif kind == "done":
-                if not is_multi:
-                    summary_display = f"{display_text}\n\n✅ {payload.status_message}"
-                    yield payload.output_path, *([gr.update(value=None)] * 5), payload.seed, summary_display
-                    return
-                sweep_files[idx] = payload.output_path
-                if idx == total - 1:
-                    summary_display = f"{display_text}\n\n✅ {plan['summary_msg']}"
-                    yield None, *(_sweep_updates(sweep_files)), plan["last_seed"], summary_display
-                    return
-                yield None, *(_sweep_updates(sweep_files)), gr.update(), display_text
-            elif kind == "cancelled":
-                yield None, *(_sweep_updates(sweep_files)), gr.update(), display_text
-                return
-            elif kind == "error":
-                toast_msg, full_log = _format_slot_error(payload, duration, model_name, logs)
-                yield None, *(_sweep_updates(sweep_files)), gr.update(), full_log
-                raise gr.Error(toast_msg) from payload
 
 
 def build_model_tab(
@@ -1306,10 +1155,16 @@ def build_model_tab(
                             info=SEED_INFO["Single"],
                         )
                         with gr.Row(elem_classes=["seed-actions"]):
-                            random_seed_btn = gr.Button("Random", size="sm", min_width=60)
-                            reuse_seed_btn = gr.Button("Reuse Last", size="sm", min_width=60, interactive=False)
+                            random_seed_btn = gr.Button(
+                                "Random", size="sm", min_width=60
+                            )
+                            reuse_seed_btn = gr.Button(
+                                "Reuse Last", size="sm", min_width=60, interactive=False
+                            )
             last_seed_box = gr.Number(value=None, precision=0, visible=False)
-            with gr.Accordion(AUDIO_ACCORDION_LABEL, open=False, elem_classes=["option-accordion"]) as audio_accordion:
+            with gr.Accordion(
+                AUDIO_ACCORDION_LABEL, open=False, elem_classes=["option-accordion"]
+            ) as audio_accordion:
                 audio_mode = gr.Radio(
                     choices=["Off", "Audio-to-Audio (Remix)", "Inpainting"],
                     value="Off",
@@ -1331,9 +1186,13 @@ def build_model_tab(
                     info="Lower values preserve more of the source audio; 1.0 regenerates freely.",
                     visible=False,
                 )
-                with gr.Group(visible=False, elem_classes=["inpaint-panel"]) as inpaint_row:
+                with gr.Group(
+                    visible=False, elem_classes=["inpaint-panel"]
+                ) as inpaint_row:
                     inpaint_range = gr.HTML(
-                        value=_render_inpaint_range_html(model_name, float(spec.max_duration), 0.0, 5.0),
+                        value=_render_inpaint_range_html(
+                            model_name, float(spec.max_duration), 0.0, 5.0
+                        ),
                     )
                     with gr.Row(elem_classes=["inpaint-controls-row"]):
                         with gr.Column(scale=1, min_width=150):
@@ -1354,7 +1213,9 @@ def build_model_tab(
                                 elem_id=f"inpaint-end-{model_name}",
                             )
                             set_end_btn = gr.Button("Set End", size="sm")
-            with gr.Accordion(POSTPROC_ACCORDION_LABEL, open=False, elem_classes=["option-accordion"]) as postproc_accordion:
+            with gr.Accordion(
+                POSTPROC_ACCORDION_LABEL, open=False, elem_classes=["option-accordion"]
+            ) as postproc_accordion:
                 embed_metadata_toggle = gr.Checkbox(
                     label="Embed generation metadata in WAV",
                     value=True,
@@ -1401,14 +1262,28 @@ def build_model_tab(
             jobs_state = gr.State(None)
             logs_state = gr.State([])
             log_timer = gr.Timer(value=0.5, active=False)
-            with gr.Group(visible=True, elem_classes=["single-audio-box"]) as single_box:
-                output_audio = gr.Audio(label="Generated Audio", type="filepath", interactive=False)
+            with gr.Group(
+                visible=True, elem_classes=["single-audio-box"]
+            ) as single_box:
+                output_audio = gr.Audio(
+                    label="Generated Audio", type="filepath", interactive=False
+                )
             with gr.Group(visible=False, elem_classes=["sweep-box"]) as sweep_box:
-                sweep_audio_1 = gr.Audio(label="CFG 1.0", type="filepath", interactive=False)
-                sweep_audio_2 = gr.Audio(label="CFG 1.5", type="filepath", interactive=False)
-                sweep_audio_3 = gr.Audio(label="CFG 2.0", type="filepath", interactive=False)
-                sweep_audio_4 = gr.Audio(label="CFG 3.0", type="filepath", interactive=False)
-                sweep_audio_5 = gr.Audio(label="CFG 4.0", type="filepath", interactive=False, visible=False)
+                sweep_audio_1 = gr.Audio(
+                    label="CFG 1.0", type="filepath", interactive=False
+                )
+                sweep_audio_2 = gr.Audio(
+                    label="CFG 1.5", type="filepath", interactive=False
+                )
+                sweep_audio_3 = gr.Audio(
+                    label="CFG 2.0", type="filepath", interactive=False
+                )
+                sweep_audio_4 = gr.Audio(
+                    label="CFG 3.0", type="filepath", interactive=False
+                )
+                sweep_audio_5 = gr.Audio(
+                    label="CFG 4.0", type="filepath", interactive=False, visible=False
+                )
             status = gr.Textbox(
                 label="Generation Status & Telemetry",
                 value="Ready to generate.",
@@ -1428,16 +1303,22 @@ def build_model_tab(
                 sweep_vals = parse_cfg_sweep(cfg_text)
             labels = [f"CFG {c}" for c in sweep_vals]
         elif is_batch:
-            labels = [f"Variation {i + 1}" for i in range(max(2, min(5, int(batch_count))))]
+            labels = [
+                f"Variation {i + 1}" for i in range(max(2, min(5, int(batch_count))))
+            ]
         else:
             labels = []
         audio_updates = [
-            gr.update(visible=True, label=labels[i]) if i < len(labels) else gr.update(visible=False)
+            gr.update(visible=True, label=labels[i])
+            if i < len(labels)
+            else gr.update(visible=False)
             for i in range(5)
         ]
         return (
             gr.update(info=VARIATION_MODE_INFO[mode]),
-            gr.update(visible=not is_sweep),  # CFG slider stays visible in Single and Seed Batch
+            gr.update(
+                visible=not is_sweep
+            ),  # CFG slider stays visible in Single and Seed Batch
             gr.update(visible=is_sweep),
             gr.update(visible=is_batch),
             gr.update(info=SEED_INFO[mode]),
@@ -1482,8 +1363,7 @@ def build_model_tab(
             return [gr.update()] * 5
         count = max(2, min(5, int(batch_count)))
         return [
-            gr.update(visible=(i < count), label=f"Variation {i + 1}")
-            for i in range(5)
+            gr.update(visible=(i < count), label=f"Variation {i + 1}") for i in range(5)
         ]
 
     seed_batch_count.change(
@@ -1514,24 +1394,38 @@ def build_model_tab(
         outputs=[source_audio, init_noise_level, inpaint_row, audio_accordion],
     )
 
-    def on_source_audio_change(path: str | None, current_start: float | None, current_end: float | None):
+    def on_source_audio_change(
+        path: str | None, current_start: float | None, current_end: float | None
+    ):
         """Match Duration and dual-range slider bounds from the uploaded source audio."""
         if not path:
             return gr.update(), gr.update(), gr.update(), gr.update()
         try:
             src_seconds = float(sf.info(path).duration)
         except Exception:
-            gr.Warning("Could not read this audio file. Please use WAV, FLAC, OGG, or MP3.")
+            gr.Warning(
+                "Could not read this audio file. Please use WAV, FLAC, OGG, or MP3."
+            )
             return gr.update(), gr.update(), gr.update(), gr.update()
         dur_val = int(max(1, min(spec.max_duration, round(src_seconds))))
-        max_s = max(0.2, round(src_seconds, 1))
-        end_default = min(float(current_end), max_s) if (current_end and float(current_end) > 0) else min(5.0, max_s)
+        max_s = max(0.2, min(float(spec.max_duration), round(src_seconds, 1)))
+        end_default = (
+            min(float(current_end), max_s)
+            if (current_end and float(current_end) > 0)
+            else min(5.0, max_s)
+        )
         end_val = round(max(0.1, end_default), 1)
-        start_val = round(max(0.0, min(float(current_start or 0.0), max(0.0, end_val - 0.1))), 1)
+        start_val = round(
+            max(0.0, min(float(current_start or 0.0), max(0.0, end_val - 0.1))), 1
+        )
         if src_seconds > spec.max_duration:
-            gr.Info(f"Source is {src_seconds:.1f}s; Duration clamped to the model maximum of {spec.max_duration:.0f}s.")
+            gr.Info(
+                f"Source is {src_seconds:.1f}s; Duration clamped to the model maximum of {spec.max_duration:.0f}s."
+            )
         else:
-            gr.Info(f"Duration set to {dur_val}s to match the source audio ({src_seconds:.1f}s).")
+            gr.Info(
+                f"Duration set to {dur_val}s to match the source audio ({src_seconds:.1f}s)."
+            )
         return (
             dur_val,
             start_val,
@@ -1573,7 +1467,11 @@ def build_model_tab(
     def on_postproc_change(embed: bool, normalize: bool, fade: float):
         return gr.update(label=postproc_accordion_label(embed, normalize, fade))
 
-    for postproc_input in (embed_metadata_toggle, normalize_audio_toggle, fade_out_slider):
+    for postproc_input in (
+        embed_metadata_toggle,
+        normalize_audio_toggle,
+        fade_out_slider,
+    ):
         postproc_input.change(
             fn=on_postproc_change,
             inputs=[embed_metadata_toggle, normalize_audio_toggle, fade_out_slider],
@@ -1586,7 +1484,9 @@ def build_model_tab(
             audio_updates = []
             for i in range(5):
                 if i < len(vals):
-                    audio_updates.append(gr.update(visible=True, label=f"CFG {vals[i]}"))
+                    audio_updates.append(
+                        gr.update(visible=True, label=f"CFG {vals[i]}")
+                    )
                 else:
                     audio_updates.append(gr.update(visible=False))
             return (
@@ -1699,7 +1599,7 @@ def build_model_tab(
             normalize_audio=norm_val,
             fade_out_seconds=fade_val,
         )
-        _UI_CANCEL_EVENT.clear()
+        plan["job_id"] = _create_job_event()
         init_msg = f"Initializing {model_name}..."
         _set_live_logs(model_name, [init_msg])
         if plan["mode"] == "Single":
@@ -1748,27 +1648,61 @@ def build_model_tab(
         logs = list(current_logs or [])
         cfg_dict = plan["configs"][0]
         init_msg = f"Initializing {plan['model_name']}..."
+        job_id = plan.get("job_id")
+        cancel_event = _get_job_event(job_id)
 
         kind, payload, display_text = _run_job_blocking(
             cfg_dict,
             progress,
             logs,
-            _UI_CANCEL_EVENT,
+            cancel_event,
             init_msg=init_msg,
             live_log_key=model_name,
         )
         if kind == "done":
             summary_display = f"{display_text}\n\n✅ {payload.status_message}"
             _set_live_logs(model_name, [summary_display])
-            return payload.output_path, payload.seed, summary_display, logs, None, gr.update(interactive=True), gr.update(interactive=False), gr.Timer(active=False)
+            _drop_job_event(job_id)
+            return (
+                payload.output_path,
+                payload.seed,
+                summary_display,
+                logs,
+                None,
+                gr.update(interactive=True),
+                gr.update(interactive=False),
+                gr.Timer(active=False),
+            )
         if kind == "cancelled":
             _set_live_logs(model_name, [display_text])
-            return None, gr.skip(), display_text, logs, None, gr.update(interactive=True), gr.update(interactive=False), gr.Timer(active=False)
+            _drop_job_event(job_id)
+            return (
+                None,
+                gr.skip(),
+                display_text,
+                logs,
+                None,
+                gr.update(interactive=True),
+                gr.update(interactive=False),
+                gr.Timer(active=False),
+            )
 
-        toast_msg, full_log = _format_slot_error(payload, cfg_dict["duration"], plan["model_name"], logs)
+        toast_msg, full_log = _format_slot_error(
+            payload, cfg_dict["duration"], plan["model_name"], logs
+        )
         _set_live_logs(model_name, [full_log])
+        _drop_job_event(job_id)
         gr.Warning(toast_msg)
-        return None, gr.skip(), full_log, logs, None, gr.update(interactive=True), gr.update(interactive=False), gr.Timer(active=False)
+        return (
+            None,
+            gr.skip(),
+            full_log,
+            logs,
+            None,
+            gr.update(interactive=True),
+            gr.update(interactive=False),
+            gr.Timer(active=False),
+        )
 
     def run_multi_slot(
         slot_idx: int,
@@ -1776,7 +1710,11 @@ def build_model_tab(
         current_logs: list[str] | None,
         progress=gr.Progress(track_tqdm=False),
     ):
-        if not plan or plan.get("mode") == "Single" or slot_idx >= len(plan.get("configs", [])):
+        if (
+            not plan
+            or plan.get("mode") == "Single"
+            or slot_idx >= len(plan.get("configs", []))
+        ):
             return (gr.skip(),) * 8
 
         configs = plan["configs"]
@@ -1789,12 +1727,14 @@ def build_model_tab(
             header_lines.append(plan["header"])
         header_lines.append(plan["var_headers"][slot_idx])
         init_msg = f"Initializing {plan['model_name']}..."
+        job_id = plan.get("job_id")
+        cancel_event = _get_job_event(job_id)
 
         kind, payload, display_text = _run_job_blocking(
             cfg_dict,
             progress,
             logs,
-            _UI_CANCEL_EVENT,
+            cancel_event,
             header_lines=header_lines,
             init_msg=init_msg,
             live_log_key=model_name,
@@ -1803,16 +1743,59 @@ def build_model_tab(
             if is_last:
                 summary_display = f"{display_text}\n\n✅ {plan['summary_msg']}"
                 _set_live_logs(model_name, [summary_display])
-                return payload.output_path, plan["last_seed"], summary_display, logs, None, gr.update(interactive=True), gr.update(interactive=False), gr.Timer(active=False)
-            return payload.output_path, gr.skip(), display_text, logs, gr.skip(), gr.skip(), gr.skip(), gr.skip()
+                _drop_job_event(job_id)
+                return (
+                    payload.output_path,
+                    plan["last_seed"],
+                    summary_display,
+                    logs,
+                    None,
+                    gr.update(interactive=True),
+                    gr.update(interactive=False),
+                    gr.Timer(active=False),
+                )
+            return (
+                payload.output_path,
+                gr.skip(),
+                display_text,
+                logs,
+                gr.skip(),
+                gr.skip(),
+                gr.skip(),
+                gr.skip(),
+            )
         if kind == "cancelled":
             _set_live_logs(model_name, [display_text])
-            return None, gr.skip(), display_text, logs, None, gr.update(interactive=True), gr.update(interactive=False), gr.Timer(active=False)
+            if is_last:
+                _drop_job_event(job_id)
+            return (
+                None,
+                gr.skip(),
+                display_text,
+                logs,
+                None,
+                gr.update(interactive=True),
+                gr.update(interactive=False),
+                gr.Timer(active=False),
+            )
 
-        toast_msg, full_log = _format_slot_error(payload, cfg_dict["duration"], plan["model_name"], logs)
+        toast_msg, full_log = _format_slot_error(
+            payload, cfg_dict["duration"], plan["model_name"], logs
+        )
         _set_live_logs(model_name, [full_log])
+        if is_last:
+            _drop_job_event(job_id)
         gr.Warning(toast_msg)
-        return None, gr.skip(), full_log, logs, None, gr.update(interactive=True), gr.update(interactive=False), gr.Timer(active=False)
+        return (
+            None,
+            gr.skip(),
+            full_log,
+            logs,
+            None,
+            gr.update(interactive=True),
+            gr.update(interactive=False),
+            gr.Timer(active=False),
+        )
 
     ev_prep = generate_btn.click(
         fn=prepare_generation,
@@ -1862,11 +1845,13 @@ def build_model_tab(
 
         logs = list(current_logs or [])
         init_msg = f"Initializing {model_name}..."
+        job_id = plan.get("job_id")
+        cancel_event = _get_job_event(job_id)
         kind, payload, display_text = _run_load_blocking(
             model_name,
             progress,
             logs,
-            _UI_CANCEL_EVENT,
+            cancel_event,
             init_msg=init_msg,
             live_log_key=model_name,
         )
@@ -1875,13 +1860,31 @@ def build_model_tab(
             return display_text, logs, gr.skip(), gr.skip(), gr.skip(), gr.skip()
         if kind == "cancelled":
             _set_live_logs(model_name, [display_text])
-            return display_text, logs, None, gr.update(interactive=True), gr.update(interactive=False), gr.Timer(active=False)
+            _drop_job_event(job_id)
+            return (
+                display_text,
+                logs,
+                None,
+                gr.update(interactive=True),
+                gr.update(interactive=False),
+                gr.Timer(active=False),
+            )
 
         cfg_dict = (plan.get("configs") or [{}])[0]
-        toast_msg, full_log = _format_slot_error(payload, cfg_dict.get("duration", 0.0), model_name, logs)
+        toast_msg, full_log = _format_slot_error(
+            payload, cfg_dict.get("duration", 0.0), model_name, logs
+        )
         _set_live_logs(model_name, [full_log])
+        _drop_job_event(job_id)
         gr.Warning(toast_msg)
-        return full_log, logs, None, gr.update(interactive=True), gr.update(interactive=False), gr.Timer(active=False)
+        return (
+            full_log,
+            logs,
+            None,
+            gr.update(interactive=True),
+            gr.update(interactive=False),
+            gr.Timer(active=False),
+        )
 
     ev_load = ev_prep.success(
         fn=ensure_model_loaded,
@@ -1894,32 +1897,61 @@ def build_model_tab(
     ev_single = ev_load.success(
         fn=run_single_slot,
         inputs=[jobs_state, logs_state],
-        outputs=[output_audio, last_seed_box, status, logs_state, jobs_state, generate_btn, stop_btn, log_timer],
+        outputs=[
+            output_audio,
+            last_seed_box,
+            status,
+            logs_state,
+            jobs_state,
+            generate_btn,
+            stop_btn,
+            log_timer,
+        ],
         show_progress="full",
         show_progress_on=[output_audio],
     )
 
-    sweep_slots = [sweep_audio_1, sweep_audio_2, sweep_audio_3, sweep_audio_4, sweep_audio_5]
+    sweep_slots = [
+        sweep_audio_1,
+        sweep_audio_2,
+        sweep_audio_3,
+        sweep_audio_4,
+        sweep_audio_5,
+    ]
     chain_prev = ev_single
     sweep_events = []
     for idx, slot_comp in enumerate(sweep_slots):
         ev_slot = chain_prev.success(
             fn=functools.partial(run_multi_slot, idx),
             inputs=[jobs_state, logs_state],
-            outputs=[slot_comp, last_seed_box, status, logs_state, jobs_state, generate_btn, stop_btn, log_timer],
+            outputs=[
+                slot_comp,
+                last_seed_box,
+                status,
+                logs_state,
+                jobs_state,
+                generate_btn,
+                stop_btn,
+                log_timer,
+            ],
             show_progress="full",
             show_progress_on=[slot_comp],
         )
         sweep_events.append(ev_slot)
         chain_prev = ev_slot
 
-    def on_stop_click():
-        _UI_CANCEL_EVENT.set()
-        return gr.update(interactive=True), gr.update(interactive=False), gr.Timer(active=False)
+    def on_stop_click(plan: dict | None):
+        if plan and plan.get("job_id"):
+            _get_job_event(plan["job_id"]).set()
+        return (
+            gr.update(interactive=True),
+            gr.update(interactive=False),
+            gr.Timer(active=False),
+        )
 
     stop_btn.click(
         fn=on_stop_click,
-        inputs=[],
+        inputs=[jobs_state],
         outputs=[generate_btn, stop_btn, log_timer],
         cancels=[ev_prep, ev_load, ev_single, *sweep_events],
         show_progress="hidden",
@@ -1969,7 +2001,9 @@ def build_model_tab(
         )
 
         def on_select_template(evt: gr.SelectData):
-            row_idx = evt.index[0] if isinstance(evt.index, (list, tuple)) else evt.index
+            row_idx = (
+                evt.index[0] if isinstance(evt.index, (list, tuple)) else evt.index
+            )
             if row_idx is None or row_idx < 0 or row_idx >= len(spec.examples):
                 return gr.skip(), gr.skip()
             ex_prompt, ex_dur = spec.examples[row_idx][:2]
@@ -2092,7 +2126,9 @@ def create_app():
                 delete_armed_state = gr.State(False)
 
                 with gr.Row(elem_classes=["history-toolbar"]):
-                    refresh_history_btn = gr.Button("Refresh", variant="secondary", scale=1)
+                    refresh_history_btn = gr.Button(
+                        "Refresh", variant="secondary", scale=1
+                    )
                     load_settings_btn = gr.Button(
                         "Load Settings",
                         variant="primary",
@@ -2113,7 +2149,11 @@ def create_app():
                     )
 
                 with gr.Row(equal_height=True):
-                    history_audio = gr.Audio(label="Selected Output Preview", type="filepath", interactive=False)
+                    history_audio = gr.Audio(
+                        label="Selected Output Preview",
+                        type="filepath",
+                        interactive=False,
+                    )
                     history_meta = gr.Textbox(
                         label="Embedded Generation Metadata",
                         value=HISTORY_PLACEHOLDER,
@@ -2124,7 +2164,15 @@ def create_app():
                     )
 
                 history_table = gr.Dataframe(
-                    headers=["Created", "Model", "Duration", "CFG", "Seed", "Prompt", "File"],
+                    headers=[
+                        "Created",
+                        "Model",
+                        "Duration",
+                        "CFG",
+                        "Seed",
+                        "Prompt",
+                        "File",
+                    ],
                     datatype=["str", "str", "str", "str", "str", "str", "str"],
                     interactive=False,
                     wrap=True,
@@ -2134,7 +2182,7 @@ def create_app():
                 )
 
                 def refresh_history():
-                    records = list_recent_outputs()
+                    records = list_recent_outputs(limit=100)
                     msg = HISTORY_PLACEHOLDER if records else HISTORY_EMPTY_MSG
                     return (
                         _format_history_rows(records),
@@ -2149,8 +2197,17 @@ def create_app():
                     )
 
                 def on_select_row(records: list[dict], evt: gr.SelectData):
-                    row_idx = evt.index[0] if isinstance(evt.index, (list, tuple)) else evt.index
-                    if not records or row_idx is None or row_idx < 0 or row_idx >= len(records):
+                    row_idx = (
+                        evt.index[0]
+                        if isinstance(evt.index, (list, tuple))
+                        else evt.index
+                    )
+                    if (
+                        not records
+                        or row_idx is None
+                        or row_idx < 0
+                        or row_idx >= len(records)
+                    ):
                         return (
                             None,
                             None,
@@ -2161,7 +2218,9 @@ def create_app():
                             False,
                         )
                     rec = records[row_idx]
-                    has_valid_meta = bool(rec.get("has_metadata") and rec.get("model") in MODELS)
+                    has_valid_meta = bool(
+                        rec.get("has_metadata") and rec.get("model") in MODELS
+                    )
                     return (
                         rec["path"],
                         rec["path"],
@@ -2222,12 +2281,20 @@ def create_app():
                         return tuple(noop)
 
                     spec = MODELS[target_model]
-                    dur_val = max(1, min(int(spec.max_duration), round(float(meta.get("duration", spec.default_duration)))))
+                    dur_val = max(
+                        1,
+                        min(
+                            int(spec.max_duration),
+                            round(float(meta.get("duration", spec.default_duration))),
+                        ),
+                    )
                     steps_val = max(4, min(50, int(meta.get("steps", 8))))
                     cfg_val = max(1.0, min(15.0, float(meta.get("cfg_scale", 1.0))))
                     seed_val = int(meta.get("seed", -1))
                     norm_val = bool(meta.get("normalize_audio", False))
-                    fade_val = max(0.0, min(5.0, float(meta.get("fade_out_seconds", 0.0))))
+                    fade_val = max(
+                        0.0, min(5.0, float(meta.get("fade_out_seconds", 0.0)))
+                    )
 
                     updates: list = [gr.Tabs(selected=target_model)]
                     for m in tab_order:
@@ -2243,7 +2310,11 @@ def create_app():
                                     seed_val,
                                     norm_val,
                                     fade_val,
-                                    gr.update(label=postproc_accordion_label(True, norm_val, fade_val)),
+                                    gr.update(
+                                        label=postproc_accordion_label(
+                                            True, norm_val, fade_val
+                                        )
+                                    ),
                                 ]
                             )
                         else:
@@ -2258,16 +2329,28 @@ def create_app():
                         gr.Warning("Please select an output file first.")
                         return tuple(noop)
                     meta = read_wav_metadata(selected_path)
-                    target_model = meta.get("model") if (meta and meta.get("model") in MODELS) else "small-music"
+                    target_model = (
+                        meta.get("model")
+                        if (meta and meta.get("model") in MODELS)
+                        else "small-music"
+                    )
 
                     range_update = gr.update()
                     start_update = gr.update()
                     end_update = gr.update()
                     try:
                         src_seconds = float(sf.info(selected_path).duration)
-                        max_s = max(0.2, round(src_seconds, 1))
+                        max_s = max(
+                            0.2,
+                            min(
+                                float(MODELS[target_model].max_duration),
+                                round(src_seconds, 1),
+                            ),
+                        )
                         end_val = round(min(5.0, max_s), 1)
-                        range_update = _render_inpaint_range_html(target_model, max_s, 0.0, end_val)
+                        range_update = _render_inpaint_range_html(
+                            target_model, max_s, 0.0, end_val
+                        )
                         start_update = 0.0
                         end_update = end_val
                     except Exception:
@@ -2278,7 +2361,12 @@ def create_app():
                         if m == target_model:
                             updates.extend(
                                 [
-                                    gr.update(open=True, label=audio_accordion_label("Audio-to-Audio (Remix)")),
+                                    gr.update(
+                                        open=True,
+                                        label=audio_accordion_label(
+                                            "Audio-to-Audio (Remix)"
+                                        ),
+                                    ),
                                     "Audio-to-Audio (Remix)",
                                     gr.update(value=selected_path, visible=True),
                                     gr.update(visible=True),
@@ -2327,8 +2415,12 @@ def create_app():
                     delete_history_btn,
                     delete_armed_state,
                 ]
-                history_tab.select(fn=refresh_history, inputs=[], outputs=history_outputs)
-                refresh_history_btn.click(fn=refresh_history, inputs=[], outputs=history_outputs)
+                history_tab.select(
+                    fn=refresh_history, inputs=[], outputs=history_outputs
+                )
+                refresh_history_btn.click(
+                    fn=refresh_history, inputs=[], outputs=history_outputs
+                )
                 history_table.select(
                     fn=on_select_row,
                     inputs=[history_state],

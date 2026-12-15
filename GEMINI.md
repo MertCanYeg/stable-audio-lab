@@ -1,40 +1,45 @@
-# Stable Audio Lab - Project Guidelines & Rules
+# Stable Audio Lab - Development Guidelines & UI Invariants
+
+These guidelines apply to automated and human contributors working on this repository.
 
 ## 1. Strict Invariant: Zero Arbitrary Values
-- **NEVER use arbitrary, speculative, or hardcoded approximations**:
-  - Do NOT invent estimated wait times (e.g., `~9s`, `~10-15s`).
-  - Do NOT invent approximate VRAM numbers (e.g., `~2.5 GB`, `~6.5 GB`).
-  - Do NOT invent artificial progress percentage splits (e.g., `0.15 + 0.75 * step / total`).
-  - Do NOT invent model marketing names or speculative parameter tags (e.g., `"Music (433M)"`, `"Cinema & Production (1.4B)"`). Always use verified official model names (`small-music`, `small-sfx`, `medium`).
-- **All reported values must be strictly factual or live-measured**:
-  - Specifications (parameters, disk size, max duration, sample rate) must come directly from verified model configs.
-  - Telemetry (VRAM usage, step counts, execution times) must be measured live via PyTorch (`torch.cuda.memory_allocated()`) or system timers (`time.time()`).
-  - **Isolated Diffusion Step Timing**: Diffusion iteration speed (`steps/s`), elapsed sampling time, and ETAs must strictly measure the active diffusion loop. Never contaminate sampling metrics with pre-conditioning duration (e.g., T5 prompt encoding) or post-sampling VAE latent decoding.
-  - **Gradio Progress Tracking**: Always pass step tuples `progress((current_step, total_steps), desc=..., unit="steps")` to display live iteration counts, steps/s, and ETAs in the UI. Never pass bare `float` percentages during iterative sampling (which drops iteration metrics and causes generic `"processing | X.Xs"` fallback badges). Non-step stages (e.g. VRAM loading, tokenization) must use indeterminate status `progress(None, desc=...)`.
+
+- **Do not use arbitrary, speculative, or hardcoded approximations**:
+  - Do not invent estimated wait times (e.g., `~9s`, `~10-15s`).
+  - Do not invent approximate VRAM numbers (e.g., `~2.5 GB`, `~6.5 GB`).
+  - Do not invent artificial progress percentage splits (e.g., `0.15 + 0.75 * step / total`).
+  - Do not invent model names or speculative parameter tags. Always use verified official model names (`small-music`, `small-sfx`, `medium`).
+- **All reported values must be factual or measured live**:
+  - Specifications (max duration, sample rate, channels) must come from verified model configs.
+  - Telemetry (VRAM usage, step counts, execution times) must be measured via PyTorch (`torch.cuda.memory_allocated()`) or system timers.
+  - Sampling telemetry must measure the diffusion loop, not prompt encoding or VAE decoding. If full isolation is impossible for a sampler (e.g., `steps=1`), report real elapsed time instead of a fabricated minimum.
+  - Pass step tuples `progress((current_step, total_steps), desc=..., unit="steps")` for live iteration counts and ETAs. Non-step stages must use indeterminate status `progress(None, desc=...)`.
 
 ## 2. Professional UI/UX Standards
-- **No "Fake Simplicity"**: Minimal code does not mean degraded user experience.
-- **Dual Aspect Ratio Verification (16:9 & 8:9)**: When verifying UI visually via screenshots, always test across both standard full-size **16:9** (1920x1080) and snapped split-screen **8:9** (960x1080) viewports. Ensure controls, sliders, and telemetry remain readable and unclipped across both.
-- **Tab Height Invariance & Zero Clipping**: Sliders, min/max numbers, and input labels must never be clipped or wrap unexpectedly. Textboxes, banners, and action controls must maintain identical pixel heights across all tabs to prevent vertical shifting during tab navigation.
-- **Inline Typography & Badge Baseline Alignment**: Never apply `display: flex` or `align-items: center` directly to text paragraphs (`<p>`) containing inline badges (`<code>`), bold tags, or text nodes. Flex layout collapses whitespace between inline text and breaks typographic baselines. Paragraphs must remain standard text flow (`display: block`), while inline `<code>` badges must remain compact (`font-size: 0.85em`, `padding: 1px 3px`, `margin: 0`, `vertical-align: 0px`) and align with the surrounding text baseline.
-- **Form Checkbox Alignment**: In Gradio form groups, explicitly anchor checkboxes flush to the left edge (`justify-content: flex-start !important; width: 100% !important; margin-right: auto !important;`) rather than allowing default centered alignment.
-- **Action Button Standards**: Primary and secondary action buttons (`Generate`, `Clear Output`) must maintain standard `1rem` text size and `48px` minimum height across all tabs.
-- **Gradio `track_tqdm=False` Mandatory**: Always set `track_tqdm=False` on `gr.Progress()`. Never allow Gradio to monkeypatch `tqdm`. Doing so redirects console progress to `os.devnull`, captures internal third-party loops, and causes phantom duplicate bars and double-counted percentages (`175%`, `14/8 steps`).
-- **In-Place Terminal Progress (`tqdm`)**: Use a single dedicated `tqdm` bar updating in-place on a single line via `\r`. NEVER call `print()` inside a sampling callback or step loop, as `print()` emits newlines (`\n`) and breaks `tqdm`'s in-place carriage returns.
-- **Silence Third-Party Progress Noise**: Proactively silence transient internal library progress bars (e.g., `transformers` loading cached weight tensors) via `transformers.utils.logging.disable_progress_bar()` and `HF_HUB_DISABLE_PROGRESS_BARS=1`.
-- **Prompt Examples**: Always present prompt templates in non-paginated, smoothly scrollable tables (`examples_per_page=100`, CSS `overflow-y: auto`). Never use paginated numbered buttons.
-- **Immediate User Feedback**: Always acknowledge user actions immediately via `progress(None, desc=...)` at the start of execution. Never leave users waiting without visual updates.
-- **Model Transparency**: Each model tab must clearly display its exact specifications (parameters, disk size, max duration, audio format), context-aware negative prompt guidance, and a model-specific action button.
-- **Error Recovery**: Catch domain exceptions and OOM errors cleanly. Clear CUDA memory and display actionable error toasts rather than crashing.
+
+- **No "Fake Simplicity"**: Minimal code must not degrade the user experience.
+- **Dual Aspect Ratio Verification (16:9 & 8:9)**: When verifying UI changes visually, test 1920x1080 and 960x1080 viewports so controls, sliders, and telemetry remain readable and unclipped.
+- **Tab Height Invariance & Zero Clipping**: Sliders, min/max numbers, and labels must not be clipped or wrap unexpectedly. Keep action controls consistent in height across tabs.
+- **Inline Typography & Badge Alignment**: Do not apply `display: flex` directly to text paragraphs containing inline badges; keep inline `code` compact and baseline-aligned.
+- **Form Checkbox Alignment**: Anchor checkboxes in form groups flush to the left edge.
+- **Action Button Standards**: Primary/secondary action buttons (`Generate`, `Clear`) maintain `1rem` text and at least `48px` height.
+- **Gradio `track_tqdm=False` Mandatory**: Always set `track_tqdm=False` on `gr.Progress()` so Gradio does not monkeypatch `tqdm` and create duplicate progress bars.
+- **In-Place Terminal Progress (`tqdm`)**: Use a single dedicated `tqdm` bar updating in place; never `print()` inside a sampling callback.
+- **Silence Third-Party Progress Noise**: Configure `transformers` progress bars in `configure_transformers()` right before model loading, not at package import time.
+- **Prompt Examples**: Present prompt templates in scrollable, non-paginated tables (`examples_per_page=100`).
+- **Immediate User Feedback**: Acknowledge user actions immediately via `progress(None, desc=...)`.
+- **Model Banner**: Each model tab shows the model name, repository ID, max duration, audio format, and cache status from startup. Do not claim a live cache refresh or a download button unless implemented.
+- **Error Recovery**: Catch domain exceptions and OOM errors cleanly, clear CUDA memory when needed, and show actionable messages. Do not mask MCP error text; raise `ToolError` with the underlying message.
 
 ## 3. Engineering Principles (KISS, DRY, YAGNI)
-- **Urgent Targeted Fix Execution**: When the user requests a quick fix with instructions like *"fix this quickly, do not waste time"*, bypass lengthy headless browser capture chains or background diagnostic test scripts. Directly apply the targeted code fix, verify unit tests, and report back immediately.
-- **Rely on Native Framework Primitives**:
-  - Do NOT build custom worker threads, queues, or polling loops around Gradio; Gradio's internal threadpool, `gr.Progress()`, and `gr.Error()` handle concurrency and progress natively.
-  - Do NOT build complex generator `yield` streaming wrappers when standard return values `(audio_file, status_msg)` coupled with `gr.Progress()` provide superior stability and simplicity.
-  - Do NOT add wrapper layers, callback filter chains, or monkeypatches unless strictly necessary.
+
+- **Stay targeted**: Implement focused fixes, verify with tests and relevant smoke checks, and avoid unrelated refactors.
+- **Rely on Native Framework Primitives**: Prefer Gradio's queue, `gr.Progress()`, and `gr.Error()` over custom polling or wrapper layers. Keep per-job cancellation events isolated per job id rather than using one global event.
 - **Clean Architecture**:
-  - Encapsulate parameters in typed dataclasses (`GenerationConfig`) with explicit validation.
+  - Encapsulate parameters in `GenerationConfig` with explicit validation (`math.isfinite`, model max duration, inpaint bounds).
   - Maintain a clean domain exception hierarchy rooted at `StableAudioError`.
+  - Keep `core/` lazy: importing `core` or `mcp_server` must not import `torch`, `transformers`, or `stable_audio_3`. Heavy imports belong in `load_model()`/`generate_audio()`.
+  - Keep lightweight output/history helpers in `core/outputs.py`; default outputs resolve to the project root `outputs/` directory regardless of the caller's cwd, and returned paths are absolute.
   - Use `pathlib.Path` consistently across all modules.
-  - Reconfigure Windows stdout/stderr to UTF-8 (`sys.stdout.reconfigure(encoding="utf-8", errors="replace")`) on import to prevent fatal `charmap` encoding errors with progress characters and emojis.
+  - Reconfigure Windows stdout/stderr to UTF-8 in `setup_environment()`.
+- **MCP guidance**: Keep model selection explicit for SFX (`medium` with `TrackType: SFX, ` is the recommended default; `generate_sfx_tool` encodes this). Never rely on MCP client `cwd` support; use absolute script/interpreter paths in documented configs.
