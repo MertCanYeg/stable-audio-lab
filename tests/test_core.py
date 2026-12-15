@@ -14,6 +14,7 @@ from core.engine import (
     get_loaded_model_name,
     list_recent_outputs,
     parse_cfg_sweep,
+    preload_model,
     read_wav_metadata,
     slugify,
     unload_model,
@@ -27,6 +28,14 @@ from core.exceptions import (
 )
 from core.registry import MODELS, ModelSpec, get_model_spec
 from core.storage import CacheStatus, check_model_cache, is_model_cached
+
+
+def _make_set_event():
+    import threading
+
+    event = threading.Event()
+    event.set()
+    return event
 
 
 class TestSlugify(unittest.TestCase):
@@ -110,7 +119,9 @@ class TestGenerationConfig(unittest.TestCase):
     """Test GenerationConfig dataclass and validation."""
 
     def test_valid_config(self):
-        cfg = GenerationConfig(prompt="funky bass", duration=15.0, steps=8, cfg_scale=1.0)
+        cfg = GenerationConfig(
+            prompt="funky bass", duration=15.0, steps=8, cfg_scale=1.0
+        )
         cfg.validate()
         self.assertEqual(cfg.prompt, "funky bass")
 
@@ -278,7 +289,9 @@ class TestMetadataAndConfig(unittest.TestCase):
                 "cfg_scale": 1.5,
                 "seed": 123456,
             }
-            with sf.SoundFile(tmp_path, mode="w", samplerate=44100, channels=2, subtype="PCM_16") as f:
+            with sf.SoundFile(
+                tmp_path, mode="w", samplerate=44100, channels=2, subtype="PCM_16"
+            ) as f:
                 f.comment = json.dumps(meta)
                 f.title = "synthwave beat"
                 f.artist = "Stable Audio Lab"
@@ -293,6 +306,7 @@ class TestMetadataAndConfig(unittest.TestCase):
                 self.assertEqual(loaded["model"], "small-music")
         finally:
             import os
+
             if os.path.exists(tmp_path):
                 os.remove(tmp_path)
 
@@ -308,53 +322,14 @@ class TestExceptions(unittest.TestCase):
         self.assertTrue(issubclass(GenerationError, ValueError))
 
 
-class TestGenerationLifecycle(unittest.TestCase):
-    """Test output clearing on valid generation start and retention on error."""
+class TestGenerationPlan(unittest.TestCase):
+    """Test UI generation-plan validation for Single, CFG Sweep, and Seed Batch."""
 
-    def test_invalid_sweep_blocks_without_yielding_clear(self):
-        import gradio as gr
-        from app import generate
+    @staticmethod
+    def _plan(**overrides):
+        from app import _build_generation_plan
 
-        gen = generate(
-            model_name="small-sfx",
-            prompt="wind sounds",
-            negative_prompt="",
-            duration=5.0,
-            steps=8,
-            cfg=1.0,
-            cfg_sweep_text="1.0",
-            is_sweep=True,
-            embed_metadata=False,
-            seed=42,
-        )
-        with self.assertRaises(gr.Error) as ctx:
-            next(gen)
-        self.assertIn("Invalid CFG sweep input", str(ctx.exception))
-
-    def test_empty_prompt_blocks_immediately(self):
-        import gradio as gr
-        from app import generate
-
-        gen = generate(
-            model_name="small-sfx",
-            prompt="   ",
-            negative_prompt="",
-            duration=5.0,
-            steps=8,
-            cfg=1.0,
-            cfg_sweep_text="1.0, 2.0",
-            is_sweep=True,
-            embed_metadata=False,
-            seed=42,
-        )
-        with self.assertRaises(gr.Error) as ctx:
-            next(gen)
-        self.assertIn("Prompt cannot be empty", str(ctx.exception))
-
-    def test_valid_start_clears_outputs_immediately(self):
-        from app import generate
-
-        gen = generate(
+        kwargs = dict(
             model_name="small-sfx",
             prompt="ocean waves",
             negative_prompt="",
@@ -362,19 +337,58 @@ class TestGenerationLifecycle(unittest.TestCase):
             steps=8,
             cfg=1.0,
             cfg_sweep_text="1.0, 2.0, 3.0",
-            is_sweep=True,
+            is_sweep="CFG Sweep",
             embed_metadata=False,
             seed=42,
         )
-        first_step = next(gen)
-        out_single, s1, s2, s3, s4, s5, _last_seed, status = first_step
-        self.assertIsNone(out_single)
-        self.assertIsNone(s1["value"])
-        self.assertIsNone(s2["value"])
-        self.assertIsNone(s3["value"])
-        self.assertIsNone(s4["value"])
-        self.assertIsNone(s5["value"])
-        self.assertIn("Initializing small-sfx", status)
+        kwargs.update(overrides)
+        return _build_generation_plan(**kwargs)
+
+    def test_invalid_sweep_is_rejected(self):
+        import gradio as gr
+
+        with self.assertRaises(gr.Error) as ctx:
+            self._plan(cfg_sweep_text="1.0")
+        self.assertIn("Invalid CFG sweep input", str(ctx.exception))
+
+    def test_empty_prompt_is_rejected(self):
+        import gradio as gr
+
+        with self.assertRaises(gr.Error) as ctx:
+            self._plan(prompt="   ")
+        self.assertIn("Prompt cannot be empty", str(ctx.exception))
+
+    def test_valid_cfg_sweep_plan(self):
+        plan = self._plan()
+        self.assertEqual(plan["mode"], "CFG Sweep")
+        self.assertEqual(len(plan["configs"]), 3)
+        self.assertEqual(plan["labels"], ["CFG 1.0", "CFG 2.0", "CFG 3.0"])
+        self.assertEqual({c["seed"] for c in plan["configs"]}, {42})
+        self.assertEqual([c["cfg_scale"] for c in plan["configs"]], [1.0, 2.0, 3.0])
+
+    def test_seed_batch_plan_and_audio_mode_validation(self):
+        import gradio as gr
+
+        with self.assertRaises(gr.Error):
+            self._plan(
+                is_sweep="Single",
+                audio_mode="Audio-to-Audio (Remix)",
+                source_audio=None,
+            )
+
+        plan = self._plan(
+            is_sweep="Seed Batch",
+            cfg=1.5,
+            cfg_sweep_text="1.0, 2.0",
+            seed=100,
+            seed_batch_count=3,
+        )
+        self.assertEqual(plan["mode"], "Seed Batch")
+        self.assertEqual([c["seed"] for c in plan["configs"]], [100, 101, 102])
+        self.assertEqual([c["cfg_scale"] for c in plan["configs"]], [1.5, 1.5, 1.5])
+        self.assertEqual(plan["labels"], ["Seed 100", "Seed 101", "Seed 102"])
+        self.assertEqual(plan["last_seed"], 100)
+        self.assertIn("Completed Seed Batch: 3 variations", plan["summary_msg"])
 
 
 class TestRobustnessAndCancellation(unittest.TestCase):
@@ -416,7 +430,9 @@ class TestRobustnessAndCancellation(unittest.TestCase):
             wav1 = os.path.join(tmp_dir, "older_no_meta.wav")
             wav2 = os.path.join(tmp_dir, "newer_with_meta.wav")
 
-            with sf.SoundFile(wav1, mode="w", samplerate=44100, channels=2, subtype="PCM_16") as f:
+            with sf.SoundFile(
+                wav1, mode="w", samplerate=44100, channels=2, subtype="PCM_16"
+            ) as f:
                 f.write(np.zeros((4410, 2), dtype=np.float32))
 
             time.sleep(0.05)
@@ -430,7 +446,9 @@ class TestRobustnessAndCancellation(unittest.TestCase):
                 "cfg_scale": 2.0,
                 "seed": 999,
             }
-            with sf.SoundFile(wav2, mode="w", samplerate=44100, channels=2, subtype="PCM_16") as f:
+            with sf.SoundFile(
+                wav2, mode="w", samplerate=44100, channels=2, subtype="PCM_16"
+            ) as f:
                 f.comment = json.dumps(meta)
                 f.write(np.zeros((4410, 2), dtype=np.float32))
 
@@ -466,125 +484,74 @@ class TestRobustnessAndCancellation(unittest.TestCase):
         self.assertTrue(acquired)
         _INFERENCE_LOCK.release()
 
-    def test_app_generate_progress_proxy_and_heartbeat(self):
+    def test_job_cancel_events_are_isolated(self):
+        from app import _create_job_event, _drop_job_event, _get_job_event
+
+        job_a = _create_job_event()
+        job_b = _create_job_event()
+        try:
+            event_a = _get_job_event(job_a)
+            event_b = _get_job_event(job_b)
+            self.assertIsNot(event_a, event_b)
+            event_a.set()
+            self.assertTrue(_get_job_event(job_a).is_set())
+            self.assertFalse(_get_job_event(job_b).is_set())
+        finally:
+            _drop_job_event(job_a)
+            _drop_job_event(job_b)
+        # Missing job ids fall back to a fresh, unset event.
+        self.assertFalse(_get_job_event(job_a).is_set())
+
+    def test_run_job_blocking_cancellation(self):
+        import threading
         import time
         from unittest.mock import patch
-        from app import generate
+        from app import _run_job_blocking
 
-        progress_calls = []
+        cancel_event = threading.Event()
 
-        def fake_progress(value, desc=None, unit=None):
-            progress_calls.append((value, desc, unit))
-
-        def fake_generate_audio(config, progress=None, status_callback=None, cancel_event=None):
-            if status_callback:
-                status_callback("[load] [1/4] Building architecture...")
-            if progress:
-                progress(None, desc="Building...")
-            # Stay silent longer than the 2s heartbeat threshold
-            time.sleep(2.2)
-            if progress:
-                progress((1, 2), desc="Sampling", unit="steps")
-                progress((2, 2), desc="Sampling", unit="steps")
-            return GenerationResult(
-                output_path="outputs/fake.wav",
-                status_message="Generated 5.0s audio in 2.20s (4.0 steps/s) | Model: small-sfx | Seed: 42 | Saved: fake.wav",
-                duration=5.0,
-                elapsed=2.2,
-                speed=4.0,
-                seed=42,
-            )
-
-        with patch("app.generate_audio", side_effect=fake_generate_audio):
-            outputs = list(
-                generate(
-                    model_name="small-sfx",
-                    prompt="ocean waves",
-                    negative_prompt="",
-                    duration=5.0,
-                    steps=2,
-                    cfg=1.0,
-                    cfg_sweep_text="1.0, 2.0",
-                    is_sweep=False,
-                    embed_metadata=False,
-                    seed=42,
-                    progress=fake_progress,
-                )
-            )
-
-        # Verify progress events were executed on main thread with expected payloads
-        self.assertIn((None, "Building...", None), progress_calls)
-        self.assertIn(((1, 2), "Sampling", "steps"), progress_calls)
-        self.assertIn(((2, 2), "Sampling", "steps"), progress_calls)
-
-        # Verify at least one heartbeat update appended live elapsed seconds
-        statuses = [item[-1] for item in outputs]
-        self.assertTrue(any("Building architecture... (" in s and "s)" in s for s in statuses))
-        self.assertEqual(outputs[-1][0], "outputs/fake.wav")
-
-    def test_app_generate_sets_cancel_event_on_close(self):
-        import time
-        from unittest.mock import patch
-        from app import generate
-
-        captured = {}
-
-        def blocking_generate_audio(config, progress=None, status_callback=None, cancel_event=None):
-            captured["event"] = cancel_event
-            if status_callback:
-                status_callback("[load] [1/4] Working...")
+        def blocking_generate_audio(
+            config, progress=None, status_callback=None, cancel_event=None
+        ):
             while not cancel_event.is_set():
-                time.sleep(0.05)
+                time.sleep(0.02)
             raise GenerationCancelledError("Generation cancelled.")
 
-        with patch("app.generate_audio", side_effect=blocking_generate_audio):
-            gen = generate(
-                model_name="small-sfx",
-                prompt="ocean waves",
-                negative_prompt="",
-                duration=5.0,
-                steps=4,
-                cfg=1.0,
-                cfg_sweep_text="1.0, 2.0",
-                is_sweep=False,
-                embed_metadata=False,
-                seed=42,
-            )
-            next(gen)  # Initial clear (before worker starts)
-            next(gen)  # Worker started and entered try/finally loop
-            gen.close()
+        def trigger_cancel():
             time.sleep(0.1)
+            cancel_event.set()
 
-        self.assertIn("event", captured)
-        self.assertTrue(captured["event"].is_set())
+        cancel_thread = threading.Thread(target=trigger_cancel, daemon=True)
+        cancel_thread.start()
+        with patch("app.generate_audio", side_effect=blocking_generate_audio):
+            kind, payload, _ = _run_job_blocking(
+                {
+                    "model_name": "small-sfx",
+                    "prompt": "ocean waves",
+                    "duration": 5.0,
+                    "steps": 4,
+                },
+                None,
+                [],
+                cancel_event,
+            )
+        self.assertEqual(kind, "cancelled")
+        self.assertIsNone(payload)
 
-    def test_app_generate_oom_and_memory_error_recovery(self):
-        from unittest.mock import patch
-        import gradio as gr
+    def test_format_slot_error_oom_and_memory_error_recovery(self):
         import torch
-        from app import generate
+        from app import _format_slot_error
 
-        for exc_cls in (torch.cuda.OutOfMemoryError, MemoryError):
+        for exc_cls, expected_text in (
+            (torch.cuda.OutOfMemoryError, "GPU out of memory"),
+            (MemoryError, "System RAM exhausted"),
+        ):
             _MODEL_CACHE["dummy"] = object()
-
-            def failing_generate_audio(config, progress=None, status_callback=None, cancel_event=None):
-                raise exc_cls("out of memory")
-
-            with patch("app.generate_audio", side_effect=failing_generate_audio):
-                gen = generate(
-                    model_name="small-sfx",
-                    prompt="ocean waves",
-                    negative_prompt="",
-                    duration=5.0,
-                    steps=4,
-                    cfg=1.0,
-                    cfg_sweep_text="1.0, 2.0",
-                    is_sweep=False,
-                    embed_metadata=False,
-                    seed=42,
-                )
-                with self.assertRaises(gr.Error):
-                    list(gen)
+            toast_msg, full_log = _format_slot_error(
+                exc_cls("out of memory"), 5.0, "small-sfx", ["[load] working..."]
+            )
+            self.assertIn(expected_text, toast_msg)
+            self.assertIn(expected_text, full_log)
             self.assertEqual(len(_MODEL_CACHE), 0)
 
     def test_generation_config_audio_and_postproc_validation(self):
@@ -595,8 +562,15 @@ class TestRobustnessAndCancellation(unittest.TestCase):
             tmp_path = tmp.name
 
         try:
-            GenerationConfig(prompt="lo-fi remix", init_audio_path=tmp_path, init_noise_level=0.6).validate()
-            GenerationConfig(prompt="fill gap", inpaint_audio_path=tmp_path, inpaint_start=1.0, inpaint_end=4.0).validate()
+            GenerationConfig(
+                prompt="lo-fi remix", init_audio_path=tmp_path, init_noise_level=0.6
+            ).validate()
+            GenerationConfig(
+                prompt="fill gap",
+                inpaint_audio_path=tmp_path,
+                inpaint_start=1.0,
+                inpaint_end=4.0,
+            ).validate()
 
             with self.assertRaises(GenerationError):
                 GenerationConfig(
@@ -608,36 +582,224 @@ class TestRobustnessAndCancellation(unittest.TestCase):
                 ).validate()
 
             with self.assertRaises(GenerationError):
-                GenerationConfig(prompt="remix", init_audio_path=tmp_path, init_noise_level=0.0).validate()
+                GenerationConfig(
+                    prompt="remix", init_audio_path=tmp_path, init_noise_level=0.0
+                ).validate()
             with self.assertRaises(GenerationError):
-                GenerationConfig(prompt="remix", init_audio_path=tmp_path, init_noise_level=1.5).validate()
+                GenerationConfig(
+                    prompt="remix", init_audio_path=tmp_path, init_noise_level=1.5
+                ).validate()
 
             with self.assertRaises(GenerationError):
-                GenerationConfig(prompt="inpaint", inpaint_audio_path=tmp_path, inpaint_start=5.0, inpaint_end=3.0).validate()
+                GenerationConfig(
+                    prompt="inpaint",
+                    inpaint_audio_path=tmp_path,
+                    inpaint_start=5.0,
+                    inpaint_end=3.0,
+                ).validate()
             with self.assertRaises(GenerationError):
-                GenerationConfig(prompt="inpaint", duration=4.0, inpaint_audio_path=tmp_path, inpaint_start=4.0, inpaint_end=6.0).validate()
+                GenerationConfig(
+                    prompt="inpaint",
+                    duration=4.0,
+                    inpaint_audio_path=tmp_path,
+                    inpaint_start=4.0,
+                    inpaint_end=6.0,
+                ).validate()
 
             with self.assertRaises(GenerationError):
-                GenerationConfig(prompt="remix", init_audio_path="does_not_exist_12345.wav").validate()
+                GenerationConfig(
+                    prompt="remix", init_audio_path="does_not_exist_12345.wav"
+                ).validate()
 
             with self.assertRaises(GenerationError):
                 GenerationConfig(prompt="fade", fade_out_seconds=-1.0).validate()
+
+            with self.assertRaises(GenerationError):
+                GenerationConfig(
+                    prompt="inpaint past duration",
+                    duration=3.0,
+                    inpaint_audio_path=tmp_path,
+                    inpaint_start=1.0,
+                    inpaint_end=4.0,
+                ).validate()
         finally:
             if os.path.exists(tmp_path):
                 os.remove(tmp_path)
+
+    def test_generation_config_duration_and_finite_validation(self):
+        GenerationConfig(
+            prompt="max small", model_name="small-music", duration=120.0
+        ).validate()
+        GenerationConfig(
+            prompt="max medium", model_name="medium", duration=380.0
+        ).validate()
+
+        for cfg in (
+            GenerationConfig(
+                prompt="too long small", model_name="small-music", duration=120.5
+            ),
+            GenerationConfig(
+                prompt="too long sfx", model_name="small-sfx", duration=121.0
+            ),
+            GenerationConfig(
+                prompt="too long medium", model_name="medium", duration=381.0
+            ),
+            GenerationConfig(prompt="nan duration", duration=float("nan")),
+            GenerationConfig(prompt="inf duration", duration=float("inf")),
+            GenerationConfig(prompt="inf cfg", cfg_scale=float("inf")),
+            GenerationConfig(prompt="nan fade", fade_out_seconds=float("nan")),
+            GenerationConfig(prompt="nan noise", init_noise_level=float("nan")),
+        ):
+            with self.assertRaises(GenerationError):
+                cfg.validate()
+
+    def test_default_output_dir_and_unique_output_paths(self):
+        import tempfile
+        from pathlib import Path
+        from core.outputs import DEFAULT_OUTPUT_DIR, build_output_path
+
+        project_root = Path(__file__).resolve().parents[1]
+        self.assertTrue(DEFAULT_OUTPUT_DIR.is_absolute())
+        self.assertEqual(DEFAULT_OUTPUT_DIR, project_root / "outputs")
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            first = build_output_path(tmp_dir, "small-sfx", "sword clash", 1.0, 42)
+            self.assertIn("seed42", first.name)
+            self.assertIn("sword_clash", first.name)
+            first.write_bytes(b"RIFF")
+            second = build_output_path(tmp_dir, "small-sfx", "sword clash", 1.0, 42)
+            self.assertNotEqual(first, second)
+            self.assertTrue(second.name.endswith("_2.wav"))
+
+    def test_model_files_include_tokenizer_assets(self):
+        from core.storage import MODEL_FILES
+
+        for required in (
+            "model_config.json",
+            "model.safetensors",
+            "t5gemma-b-b-ul2/config.json",
+            "t5gemma-b-b-ul2/model.safetensors",
+            "t5gemma-b-b-ul2/special_tokens_map.json",
+            "t5gemma-b-b-ul2/tokenizer.json",
+            "t5gemma-b-b-ul2/tokenizer_config.json",
+        ):
+            self.assertIn(required, MODEL_FILES)
+
+    def test_preload_model_holds_inference_lock(self):
+        import core.engine as engine
+
+        calls = []
+
+        def fake_load(model_name, **kwargs):
+            calls.append((model_name, engine._INFERENCE_LOCK.locked()))
+            return "loaded-model"
+
+        with self.assertRaises(GenerationCancelledError):
+            engine.preload_model("small-sfx", cancel_event=_make_set_event())
+
+        from unittest.mock import patch
+
+        with patch.object(engine, "load_model", side_effect=fake_load):
+            result = engine.preload_model("small-sfx")
+        self.assertEqual(result, "loaded-model")
+        self.assertEqual(calls, [("small-sfx", True)])
+        self.assertFalse(engine._INFERENCE_LOCK.locked())
+
+    def test_lazy_core_and_mcp_imports_do_not_load_torch(self):
+        import subprocess
+        import sys
+        from pathlib import Path
+
+        root = Path(__file__).resolve().parents[1]
+        code = (
+            "import sys, core, mcp_server; "
+            "assert 'torch' not in sys.modules, 'torch loaded eagerly'; "
+            "assert 'transformers' not in sys.modules, 'transformers loaded eagerly'; "
+            "print('lazy-ok')"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", code],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("lazy-ok", result.stdout)
+
+    def test_mcp_tool_errors_are_actionable(self):
+        from mcp.server.mcpserver.exceptions import ToolError
+        import mcp_server
+
+        with self.assertRaises(ToolError) as ctx:
+            mcp_server.generate_audio_tool(prompt="   ")
+        self.assertIn("Please enter a text prompt", str(ctx.exception))
+
+        with self.assertRaises(ToolError) as ctx:
+            mcp_server.generate_audio_tool(prompt="rain", model="bogus")
+        self.assertIn("Unknown model", str(ctx.exception))
+
+    def test_mcp_generate_sfx_tool_uses_medium_and_prefix(self):
+        import tempfile
+        from unittest.mock import patch
+        import mcp_server
+
+        captured = []
+
+        def fake_generate_audio(config=None, **kwargs):
+            captured.append(config)
+            return GenerationResult(
+                output_path=str(config.output_path),
+                status_message="ok",
+                duration=2.0,
+                elapsed=0.1,
+                speed=1.0,
+                seed=config.seed,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            out_path = str(__import__("pathlib").Path(tmp_dir) / "sfx.wav")
+            with patch("core.engine.generate_audio", side_effect=fake_generate_audio):
+                result = mcp_server.generate_sfx_tool(
+                    prompt="heavy sword clash", duration=2.0, output=out_path, seed=7
+                )
+                result_prefixed = mcp_server.generate_sfx_tool(
+                    prompt="TrackType: SFX, explicit prefix",
+                    negative_prompt="",
+                    output=out_path,
+                )
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["model"], "medium")
+        self.assertEqual(
+            result["output_path"], str(__import__("pathlib").Path(out_path).resolve())
+        )
+        self.assertEqual(captured[0].model_name, "medium")
+        self.assertEqual(captured[0].prompt, "TrackType: SFX, heavy sword clash")
+        self.assertEqual(
+            captured[0].negative_prompt, "music, melody, singing, speech, vocals"
+        )
+        self.assertEqual(captured[1].prompt, "TrackType: SFX, explicit prefix")
+        self.assertEqual(captured[1].negative_prompt, "")
 
     def test_apply_post_processing_normalize_and_fade(self):
         import numpy as np
 
         sr = 1000
         audio = np.full((2000, 2), 0.25, dtype=np.float32)
-        processed = apply_post_processing(audio, sample_rate=sr, normalize=True, fade_out_seconds=1.0)
+        processed = apply_post_processing(
+            audio, sample_rate=sr, normalize=True, fade_out_seconds=1.0
+        )
         expected_peak = 10.0 ** (-1.0 / 20.0)
-        self.assertAlmostEqual(float(np.max(np.abs(processed))), expected_peak, places=4)
+        self.assertAlmostEqual(
+            float(np.max(np.abs(processed))), expected_peak, places=4
+        )
         self.assertAlmostEqual(float(np.abs(processed[-1, 0])), 0.0, places=5)
 
         silent = np.zeros((1000, 2), dtype=np.float32)
-        silent_out = apply_post_processing(silent, sample_rate=sr, normalize=True, fade_out_seconds=0.5)
+        silent_out = apply_post_processing(
+            silent, sample_rate=sr, normalize=True, fade_out_seconds=0.5
+        )
         self.assertTrue(np.all(np.isfinite(silent_out)))
         self.assertEqual(float(np.max(np.abs(silent_out))), 0.0)
 
@@ -660,77 +822,9 @@ class TestRobustnessAndCancellation(unittest.TestCase):
             with self.assertRaises(GenerationError):
                 delete_output_file(txt_path, output_dir=tmp_dir)
             with self.assertRaises(GenerationError):
-                delete_output_file(os.path.join(tmp_dir, "..", "outside.wav"), output_dir=tmp_dir)
-
-    def test_app_seed_batch_and_audio_mode_validation(self):
-        from unittest.mock import patch
-        import gradio as gr
-        from app import generate
-
-        with self.assertRaises(gr.Error):
-            next(
-                generate(
-                    model_name="small-sfx",
-                    prompt="ocean waves",
-                    negative_prompt="",
-                    duration=5.0,
-                    steps=4,
-                    cfg=1.0,
-                    cfg_sweep_text="1.0, 2.0",
-                    is_sweep="Single",
-                    embed_metadata=True,
-                    seed=42,
-                    audio_mode="Audio-to-Audio (Remix)",
-                    source_audio=None,
+                delete_output_file(
+                    os.path.join(tmp_dir, "..", "outside.wav"), output_dir=tmp_dir
                 )
-            )
-
-        seen_seeds = []
-        progress_calls = []
-
-        def fake_progress(value, desc=None, unit=None):
-            progress_calls.append((value, desc, unit))
-
-        def fake_gen(config, progress=None, status_callback=None, cancel_event=None):
-            seen_seeds.append(config.seed)
-            if progress:
-                progress((1, 4), desc="Sampling", unit="steps")
-            return GenerationResult(
-                output_path=f"outputs/s_{config.seed}.wav",
-                status_message="ok",
-                duration=config.duration,
-                elapsed=0.1,
-                speed=10.0,
-                seed=config.seed,
-            )
-
-        with patch("app.generate_audio", side_effect=fake_gen):
-            outputs = list(
-                generate(
-                    model_name="small-sfx",
-                    prompt="ocean waves",
-                    negative_prompt="",
-                    duration=5.0,
-                    steps=4,
-                    cfg=1.5,
-                    cfg_sweep_text="1.0, 2.0",
-                    is_sweep="Seed Batch",
-                    embed_metadata=True,
-                    seed=100,
-                    seed_batch_count=3,
-                    progress=fake_progress,
-                )
-            )
-
-        self.assertEqual(seen_seeds, [100, 101, 102])
-        last = outputs[-1]
-        self.assertEqual(last[1]["value"], "outputs/s_100.wav")
-        self.assertEqual(last[2]["value"], "outputs/s_101.wav")
-        self.assertEqual(last[3]["value"], "outputs/s_102.wav")
-        self.assertEqual(last[6], 100)
-        self.assertIn("Completed Seed Batch: 3 variations", last[-1])
-        self.assertTrue(any("[1/3 · Seed 100] Sampling" == desc for _, desc, _ in progress_calls))
-        self.assertTrue(any("[3/3 · Seed 102] Sampling" == desc for _, desc, _ in progress_calls))
 
     def test_accordion_label_helpers(self):
         from app import (
@@ -743,7 +837,9 @@ class TestRobustnessAndCancellation(unittest.TestCase):
         self.assertEqual(audio_accordion_label("Off"), AUDIO_ACCORDION_LABEL)
         self.assertIn("Remix active", audio_accordion_label("Audio-to-Audio (Remix)"))
         self.assertIn("Inpainting active", audio_accordion_label("Inpainting"))
-        self.assertEqual(postproc_accordion_label(True, False, 0.0), POSTPROC_ACCORDION_LABEL)
+        self.assertEqual(
+            postproc_accordion_label(True, False, 0.0), POSTPROC_ACCORDION_LABEL
+        )
         summary = postproc_accordion_label(False, True, 1.5)
         self.assertIn("Normalize", summary)
         self.assertIn("Fade 1.5s", summary)
@@ -756,8 +852,10 @@ class TestRobustnessAndCancellation(unittest.TestCase):
 
         demo = create_app()
         progress_deps = [
-            d for d in demo.fns.values()
-            if getattr(d, "show_progress", None) == "full" and getattr(d, "show_progress_on", None)
+            d
+            for d in demo.fns.values()
+            if getattr(d, "show_progress", None) == "full"
+            and getattr(d, "show_progress_on", None)
         ]
         # 3 model tabs * (1 model banner load + 1 single audio slot + 5 sweep audio slots) = 21 targets
         self.assertEqual(len(progress_deps), 21)
@@ -788,7 +886,9 @@ class TestRobustnessAndCancellation(unittest.TestCase):
         def fake_progress(val, desc=None, unit=None):
             progress_calls.append((val, desc, unit))
 
-        def fake_load_model(model_name, progress=None, status_callback=None, cancel_event=None):
+        def fake_load_model(
+            model_name, progress=None, status_callback=None, cancel_event=None
+        ):
             if status_callback:
                 status_callback("[load] [1/4] Building...")
             if progress:
@@ -798,7 +898,7 @@ class TestRobustnessAndCancellation(unittest.TestCase):
 
         logs = ["Initializing medium..."]
         _LIVE_LOGS.pop("load-tab", None)
-        with patch("app.load_model", side_effect=fake_load_model):
+        with patch("app.preload_model", side_effect=fake_load_model):
             kind, payload, display_text = _run_load_blocking(
                 "medium",
                 fake_progress,
@@ -819,7 +919,8 @@ class TestRobustnessAndCancellation(unittest.TestCase):
         # Verify ensure_model_loaded skips instantaneously when model is already cached in VRAM
         demo = create_app()
         load_deps = [
-            d for d in demo.fns.values()
+            d
+            for d in demo.fns.values()
             if getattr(d, "show_progress", None) == "full"
             and getattr(d, "show_progress_on", None)
             and isinstance(d.show_progress_on[0], gr.Markdown)
@@ -827,7 +928,9 @@ class TestRobustnessAndCancellation(unittest.TestCase):
         self.assertEqual(len(load_deps), 3)
         with patch("app.get_loaded_model_name", return_value="small-music"):
             small_music_loader = load_deps[0].fn
-            res = small_music_loader({"model_name": "small-music", "configs": []}, ["Initializing..."])
+            res = small_music_loader(
+                {"model_name": "small-music", "configs": []}, ["Initializing..."]
+            )
             self.assertEqual(len(res), 6)
             self.assertTrue(all(x == gr.skip() for x in res))
 
@@ -842,7 +945,9 @@ class TestRobustnessAndCancellation(unittest.TestCase):
         def fake_progress(val, desc=None, unit=None):
             progress_calls.append((val, desc, unit))
 
-        def fake_generate_audio(config, progress=None, status_callback=None, cancel_event=None):
+        def fake_generate_audio(
+            config, progress=None, status_callback=None, cancel_event=None
+        ):
             if status_callback:
                 status_callback("[load] [1/4] Building...")
             if progress:
@@ -864,7 +969,12 @@ class TestRobustnessAndCancellation(unittest.TestCase):
         _LIVE_LOGS.pop("test-tab", None)
         with patch("app.generate_audio", side_effect=fake_generate_audio):
             kind, payload, _ = _run_job_blocking(
-                {"model_name": "small-sfx", "prompt": "waves", "duration": 5.0, "steps": 2},
+                {
+                    "model_name": "small-sfx",
+                    "prompt": "waves",
+                    "duration": 5.0,
+                    "steps": 2,
+                },
                 fake_progress,
                 logs,
                 threading.Event(),
@@ -873,16 +983,29 @@ class TestRobustnessAndCancellation(unittest.TestCase):
 
         self.assertEqual(kind, "done")
         self.assertEqual(payload.output_path, "outputs/ok.wav")
-        self.assertTrue(any(val == (0, None) and "Building..." in (desc or "") and "s)" in (desc or "") for val, desc, _ in progress_calls))
-        self.assertIn(((1, 2), "Sampling · 2.0 st/s (ETA: 1s)", "steps"), progress_calls)
-        self.assertIn(((2, 2), "Sampling · 2.0 st/s (ETA: 0s)", "steps"), progress_calls)
+        self.assertTrue(
+            any(
+                val == (0, None)
+                and "Building..." in (desc or "")
+                and "s)" in (desc or "")
+                for val, desc, _ in progress_calls
+            )
+        )
+        self.assertIn(
+            ((1, 2), "Sampling · 2.0 st/s (ETA: 1s)", "steps"), progress_calls
+        )
+        self.assertIn(
+            ((2, 2), "Sampling · 2.0 st/s (ETA: 0s)", "steps"), progress_calls
+        )
         self.assertIn("[load] [1/4] Building...", _format_live_logs("test-tab"))
         _LIVE_LOGS.pop("test-tab", None)
 
     def test_read_playhead_js_helper(self):
         from app import _read_playhead_js, _render_inpaint_range_html
 
-        js_code = _read_playhead_js("source-audio-small-music", "small-music", is_end=True)
+        js_code = _read_playhead_js(
+            "source-audio-small-music", "small-music", is_end=True
+        )
         self.assertIn("source-audio-small-music", js_code)
         self.assertIn("time#time", js_code)
         self.assertLess(js_code.index("time#time"), js_code.index("currentTime"))
@@ -906,9 +1029,16 @@ class TestRobustnessAndCancellation(unittest.TestCase):
         self.assertEqual(args.models, ["small-sfx"])
         self.assertTrue(args.force)
 
+        alias_args = download_models.parse_args(["--model", "medium"])
+        self.assertEqual(alias_args.models, ["medium"])
+        self.assertTrue(download_models.parse_args(["--status"]).status)
+
         models_info = mcp_server.list_models_tool()
         self.assertIn("loaded_model", models_info)
         self.assertEqual(len(models_info["models"]), 3)
+        self.assertTrue(all(m.get("recommended_use") for m in models_info["models"]))
+        medium_info = next(m for m in models_info["models"] if m["name"] == "medium")
+        self.assertIn("recommended", medium_info["recommended_use"].lower())
 
         unload_res = mcp_server.unload_model_tool()
         self.assertIn("status", unload_res)
@@ -919,13 +1049,19 @@ class TestRobustnessAndCancellation(unittest.TestCase):
     def test_format_tqdm_stats_matches_terminal_units(self):
         from core.engine import _format_tqdm_stats
 
-        slow = _format_tqdm_stats({"elapsed": 56.0, "rate": 1.0 / 11.36}, current=5, total_steps=16)
+        slow = _format_tqdm_stats(
+            {"elapsed": 56.0, "rate": 1.0 / 11.36}, current=5, total_steps=16
+        )
         self.assertEqual(slow, "[00:56<02:04, 11.36s/step]")
 
-        fast = _format_tqdm_stats({"elapsed": 2.0, "rate": 2.5}, current=5, total_steps=10)
+        fast = _format_tqdm_stats(
+            {"elapsed": 2.0, "rate": 2.5}, current=5, total_steps=10
+        )
         self.assertEqual(fast, "[00:02<00:02, 2.50step/s]")
 
-        initial = _format_tqdm_stats({"elapsed": 0.0, "rate": None}, current=1, total_steps=16)
+        initial = _format_tqdm_stats(
+            {"elapsed": 0.0, "rate": None}, current=1, total_steps=16
+        )
         self.assertEqual(initial, "")
 
 

@@ -10,7 +10,16 @@ from huggingface_hub import hf_hub_download, try_to_load_from_cache
 from core.exceptions import ModelDownloadError
 from core.registry import get_model_spec
 
-MODEL_FILES = ("model_config.json", "model.safetensors", "t5gemma-b-b-ul2/model.safetensors")
+# Files required to load each model fully offline (weights, config, and T5 tokenizer assets).
+MODEL_FILES = (
+    "model_config.json",
+    "model.safetensors",
+    "t5gemma-b-b-ul2/config.json",
+    "t5gemma-b-b-ul2/model.safetensors",
+    "t5gemma-b-b-ul2/special_tokens_map.json",
+    "t5gemma-b-b-ul2/tokenizer.json",
+    "t5gemma-b-b-ul2/tokenizer_config.json",
+)
 
 
 class CacheStatus(NamedTuple):
@@ -21,7 +30,11 @@ class CacheStatus(NamedTuple):
     status_text: str
 
     def to_dict(self) -> dict:
-        return {"downloaded": self.downloaded, "size_gb": self.size_gb, "status_text": self.status_text}
+        return {
+            "downloaded": self.downloaded,
+            "size_gb": self.size_gb,
+            "status_text": self.status_text,
+        }
 
 
 def check_model_cache(model_name: str) -> CacheStatus:
@@ -68,7 +81,9 @@ def _download_model(
         print(f"[{model_name}] {desc}")
 
         try:
-            hf_hub_download(repo_id=spec.repo_id, filename=filename, force_download=force)
+            hf_hub_download(
+                repo_id=spec.repo_id, filename=filename, force_download=force
+            )
         except Exception as e:
             err_msg = f"Failed to download {filename} from {spec.repo_id}: {e}"
             print(f"Error: {err_msg}")
@@ -87,7 +102,9 @@ def download_model(
     progress_callback: Optional[Callable[[float, str], None]] = None,
 ) -> bool:
     """Download model files from Hugging Face Hub with progress reporting."""
-    ok, _ = _download_model(model_name, force=force, progress_callback=progress_callback)
+    ok, _ = _download_model(
+        model_name, force=force, progress_callback=progress_callback
+    )
     return ok
 
 
@@ -99,8 +116,12 @@ def ensure_model_ready(
     if not is_model_cached(model_name):
         print(f"[{model_name}] Weights not cached locally. Starting download...")
         if progress_callback:
-            progress_callback(0.0, f"Downloading '{model_name}' weights from Hugging Face...")
-        ok, err_detail = _download_model(model_name, progress_callback=progress_callback)
+            progress_callback(
+                0.0, f"Downloading '{model_name}' weights from Hugging Face..."
+            )
+        ok, err_detail = _download_model(
+            model_name, progress_callback=progress_callback
+        )
         if not ok:
             spec = get_model_spec(model_name)
             detail_suffix = f" ({err_detail})" if err_detail else ""

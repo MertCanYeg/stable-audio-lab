@@ -3,9 +3,10 @@
 
 import os
 import sys
+from pathlib import Path
 from dotenv import load_dotenv
 
-load_dotenv()
+load_dotenv(Path(__file__).resolve().parent / ".env")
 
 from core.compat import get_device_info
 from core import MODELS, check_model_cache
@@ -21,17 +22,28 @@ def main():
 
     try:
         import torch
+
         print(f"PyTorch      : {torch.__version__}")
         print(f"Diagnostics  : {get_device_info()}")
         if torch.cuda.is_available():
             props = torch.cuda.get_device_properties(0)
-            print(f"GPU Memory   : {props.total_memory / 1024**3:.1f} GB dedicated VRAM")
+            print(
+                f"GPU Memory   : {props.total_memory / 1024**3:.1f} GB dedicated VRAM"
+            )
     except ImportError as e:
         print(f"PyTorch      : NOT INSTALLED ({e})")
         return 1
 
     try:
-        import stable_audio_3
+        import contextlib
+
+        with (
+            open(os.devnull, "w") as devnull,
+            contextlib.redirect_stdout(devnull),
+            contextlib.redirect_stderr(devnull),
+        ):
+            import stable_audio_3  # noqa: F401
+
         print("Stable Audio : Installed")
     except ImportError as e:
         print(f"Stable Audio : NOT INSTALLED ({e})")
@@ -41,6 +53,7 @@ def main():
     token = os.getenv("HF_TOKEN") or os.getenv("HUGGING_FACE_HUB_TOKEN")
     try:
         from huggingface_hub import get_token, whoami
+
         active_token = token or get_token()
         if active_token:
             user = whoami(token=active_token).get("name", "Authenticated User")
